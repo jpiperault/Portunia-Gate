@@ -17,6 +17,24 @@ const keys = $('clavier');
 const address = $('adresse');
 const notice = $('notice');
 
+// Dernier appui au doigt : le clavier de l'écran n'est ouvert que pour écrire dans un champ.
+let fingers = false;
+function focusKeys() {
+  if (fingers) { if (document.activeElement !== keys) return; }
+  keys.focus({ preventScroll: true });
+}
+const keyboard = $('clavier-ecran');
+if (matchMedia('(pointer: coarse)').matches) keyboard.hidden = false;
+keyboard.addEventListener('pointerdown', (e) => e.preventDefault());
+keyboard.addEventListener('mousedown', (e) => e.preventDefault());
+keyboard.addEventListener('click', () => {
+  if (document.activeElement === keys) keys.blur();
+  else keys.focus({ preventScroll: true });
+});
+document.addEventListener('pointerdown', (e) => { fingers = e.pointerType === 'touch'; }, { capture: true });
+keys.addEventListener('focus', () => keyboard.classList.add('on'));
+keys.addEventListener('blur', () => keyboard.classList.remove('on'));
+
 function showNotice(title, text, actions) {
   $('notice-titre').textContent = title;
   $('notice-texte').textContent = text;
@@ -130,7 +148,7 @@ $('son').addEventListener('click', () => {
   muted = !muted;
   audioGain.gain.value = muted ? 0 : 1;
   $('son').textContent = muted ? T('Sound off', 'Son coupé') : T('Sound', 'Son');
-  keys.focus({ preventScroll: true });
+  focusKeys();
 });
 for (const ev of ['pointerdown', 'keydown']) document.addEventListener(ev, () => startAudio(), { capture: true });
 
@@ -219,6 +237,9 @@ async function connect() {
     } else if (msg.t === 'page') {
       if (document.activeElement !== address) address.value = msg.url === 'about:blank' ? '' : msg.url;
       document.title = msg.titre && msg.url !== 'about:blank' ? `${msg.titre} — ${nom}` : nom;
+    } else if (msg.t === 'champ') {
+      if (msg.saisie) keys.focus({ preventScroll: true });
+      else if (document.activeElement === keys) keys.blur();
     } else if (msg.t === 'copie') {
       if (msg.texte) navigator.clipboard.writeText(msg.texte).then(() => toast(T('Copied', 'Copié')), () => toast(T('The browser refused access to the clipboard.', 'Le navigateur a refusé l\'accès au presse-papiers.')));
     } else if (msg.t === 'message') {
@@ -226,7 +247,7 @@ async function connect() {
     } else if (msg.t === 'inactif') {
       let left = msg.s;
       clearInterval(warnTimer);
-      const update = () => showNotice(T('Still there?', 'Toujours là ?'), T(`Without activity, the browser closes in ${left} s.`, `Sans activité, le navigateur se ferme dans ${left} s.`), [[T('Continue', 'Continuer'), () => { send({ t: 'actif' }); notice.hidden = true; clearInterval(warnTimer); keys.focus(); }, true]]);
+      const update = () => showNotice(T('Still there?', 'Toujours là ?'), T(`Without activity, the browser closes in ${left} s.`, `Sans activité, le navigateur se ferme dans ${left} s.`), [[T('Continue', 'Continuer'), () => { send({ t: 'actif' }); notice.hidden = true; clearInterval(warnTimer); focusKeys(); }, true]]);
       update();
       warnTimer = setInterval(() => { left -= 1; if (left <= 0) clearInterval(warnTimer); else update(); }, 1000);
     } else if (msg.t === 'ferme') {
@@ -258,7 +279,7 @@ let moveQueued = null;
 canvas.addEventListener('pointerdown', (e) => {
   if (e.pointerType === 'touch') { touchStart(e); return; }
   e.preventDefault();
-  keys.focus({ preventScroll: true });
+  focusKeys();
   canvas.setPointerCapture(e.pointerId);
   send({ t: 'souris', e: 'bas', ...point(e), b: e.button, bs: e.buttons, n: Math.max(1, e.detail || 1), m: mods(e) });
 });
@@ -279,7 +300,9 @@ canvas.addEventListener('wheel', (e) => {
 }, { passive: false });
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
-// Doigt : un appui bref clique, un glissement fait défiler.
+// Doigt : un appui bref clique, un glissement fait défiler. Le clavier de l'écran ne s'ouvre que
+// si l'appui a mis le focus dans un champ de la page (la Gate répond « champ », 0.55.1), ou par
+// le bouton Clavier.
 let touch = null;
 function touchStart(e) {
   touch = { x: e.clientX, y: e.clientY, moved: false, p: point(e) };
@@ -297,9 +320,9 @@ function touchMove(e) {
 }
 function touchEnd() {
   if (touch && !touch.moved) {
-    keys.focus({ preventScroll: true });
     send({ t: 'souris', e: 'bas', ...touch.p, b: 0, bs: 1, n: 1, m: 0 });
     send({ t: 'souris', e: 'haut', ...touch.p, b: 0, bs: 0, n: 1, m: 0 });
+    send({ t: 'champ' });
   }
   touch = null;
 }
@@ -338,7 +361,7 @@ $('coller').addEventListener('click', async () => {
   try {
     const text = await navigator.clipboard.readText();
     if (text) send({ t: 'coller', texte: text });
-    keys.focus({ preventScroll: true });
+    focusKeys();
   } catch {
     toast(T('Press Ctrl+V in the page to paste.', 'Appuyez sur Ctrl+V dans la page pour coller.'));
   }
@@ -351,7 +374,7 @@ $('barre').addEventListener('submit', (e) => {
   const url = address.value.trim();
   if (!url) return;
   send({ t: 'aller', url });
-  keys.focus({ preventScroll: true });
+  if (fingers) address.blur(); else focusKeys();
 });
 address.addEventListener('focus', () => address.select());
 $('retour').addEventListener('click', () => send({ t: 'retour' }));

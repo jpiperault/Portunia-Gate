@@ -970,6 +970,27 @@ impl Browser {
         Ok(r["result"]["value"].as_str().unwrap_or_default().chars().take(MAX_PASTE).collect())
     }
 
+    /// Le focus de la page est-il dans un champ où l'on écrit ? (0.55.1 : sur un écran tactile,
+    /// l'onglet n'ouvre le clavier que dans ce cas.) Suit les cadres de même origine et les
+    /// racines fantômes ; un cadre d'une autre origine compte comme non.
+    async fn typing(&self) -> bool {
+        let expr = "(() => { let a = document.activeElement; \
+            for (let i = 0; i < 10 && a; i++) { \
+              if (a.shadowRoot && a.shadowRoot.activeElement) { a = a.shadowRoot.activeElement; continue; } \
+              if (a.tagName === 'IFRAME' || a.tagName === 'FRAME') { let d = null; try { d = a.contentDocument; } catch (e) {} if (d && d.activeElement) { a = d.activeElement; continue; } return false; } \
+              break; } \
+            if (!a) return false; \
+            if (a.isContentEditable) return true; \
+            if (a.disabled || a.readOnly) return false; \
+            if (a.tagName === 'TEXTAREA') return true; \
+            if (a.tagName !== 'INPUT') return false; \
+            return !['button','submit','reset','checkbox','radio','file','image','range','color','hidden'].includes((a.type || 'text').toLowerCase()); })()";
+        match self.call("Runtime.evaluate", json!({ "expression": expr, "returnByValue": true })).await {
+            Ok(r) => r["result"]["value"].as_bool().unwrap_or(false),
+            Err(_) => false,
+        }
+    }
+
     /// Message de l'onglet. Faux : l'onglet demande la fermeture.
     async fn from_tab(&mut self, v: Value, to_tab: &mpsc::Sender<ToTab>) -> Result<bool> {
         match v["t"].as_str().unwrap_or_default() {
@@ -993,6 +1014,12 @@ impl Browser {
                 if !text.is_empty() {
                     self.send("Input.insertText", json!({ "text": text })).await;
                 }
+            }
+            "champ" => {
+                // Après un appui du doigt : le temps que la page traite le clic et place le focus.
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                let on = self.typing().await;
+                let _ = to_tab.send(ToTab::Json(json!({ "t": "champ", "saisie": on }))).await;
             }
             "copier" => {
                 let text = self.selection().await.unwrap_or_default();
