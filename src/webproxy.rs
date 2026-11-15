@@ -470,6 +470,9 @@ async fn relay(state: &State, user: &User, target: &Target, req: &mut Request<Bo
     // Page HTML en mode coffre : script de remplissage du formulaire de connexion.
     let html = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|c| c.to_ascii_lowercase().starts_with("text/html"));
     let encoded = headers.get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()).is_some_and(|e| !e.eq_ignore_ascii_case("identity"));
+    if parts.status != StatusCode::SWITCHING_PROTOCOLS {
+        fresh_pages(&mut headers, html);
+    }
     let small = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok()).is_none_or(|n| n <= webvault::MAX_PAGE);
     let body = match &vault {
         Some((account, _)) if fill && document && parts.status == StatusCode::OK && html && !encoded && small => {
@@ -507,6 +510,23 @@ async fn relay(state: &State, user: &User, target: &Target, req: &mut Request<Bo
     Ok(response)
 }
 
+/// Copies gardées par le navigateur (0.57) : une page HTML est toujours revérifiée auprès du
+/// serveur (une nouvelle version du site se voit tout de suite ; s'il n'a pas changé, il répond
+/// 304 sans renvoyer la page) ; un fichier sans consigne de cache est revérifié aussi, au lieu
+/// d'être gardé une durée devinée d'après sa date. Les consignes explicites des autres fichiers
+/// (scripts et styles à nom versionné…) restent celles du serveur, comme no-store.
+fn fresh_pages(headers: &mut HeaderMap, html: bool) {
+    let given = headers.get_all(header::CACHE_CONTROL).iter().filter_map(|v| v.to_str().ok()).collect::<Vec<_>>().join(",").to_ascii_lowercase();
+    if given.contains("no-store") || given.contains("no-cache") {
+        return;
+    }
+    if html || (given.is_empty() && !headers.contains_key(header::EXPIRES)) {
+        let private = given.contains("private");
+        headers.remove(header::EXPIRES);
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(if private { "private, no-cache" } else { "no-cache" }));
+    }
+}
+
 /// Première ouverture depuis un compte : notée au journal.
 pub async fn opened(state: &State, user: &User, target: &Target, client_addr: &str, via: &str) {
     audit::note(&state.db, &user.login, "web.ouvert", json!({ "cible": target.name, "adresse": client_addr, "via": via })).await;
@@ -515,6 +535,27 @@ pub async fn opened(state: &State, user: &User, target: &Target, client_addr: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pages_toujours_reverifiees() {
+        let run = |html: bool, given: &[(&str, &str)]| {
+            let mut h = HeaderMap::new();
+            for (k, v) in given {
+                h.append(HeaderName::from_bytes(k.as_bytes()).unwrap(), HeaderValue::from_str(v).unwrap());
+            }
+            fresh_pages(&mut h, html);
+            (h.get(header::CACHE_CONTROL).map(|v| v.to_str().unwrap().to_string()), h.contains_key(header::EXPIRES))
+        };
+        // Page HTML : revérifiée même si le serveur la laisse en cache.
+        assert_eq!(run(true, &[]), (Some("no-cache".into()), false));
+        assert_eq!(run(true, &[("cache-control", "public, max-age=3600"), ("expires", "Wed, 21 Oct 2099 07:28:00 GMT")]), (Some("no-cache".into()), false));
+        assert_eq!(run(true, &[("cache-control", "private, max-age=600")]), (Some("private, no-cache".into()), false));
+        assert_eq!(run(true, &[("cache-control", "no-store")]), (Some("no-store".into()), false));
+        // Autres fichiers : consigne du serveur gardée ; sans consigne, revérifiés.
+        assert_eq!(run(false, &[("cache-control", "public, max-age=31536000, immutable")]), (Some("public, max-age=31536000, immutable".into()), false));
+        assert_eq!(run(false, &[("expires", "Wed, 21 Oct 2099 07:28:00 GMT")]), (None, true));
+        assert_eq!(run(false, &[("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT")]), (Some("no-cache".into()), false));
+    }
 
     #[test]
     fn cookies_de_la_gate_jamais_poses() {
