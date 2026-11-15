@@ -319,6 +319,33 @@ fn mouse(v: &Value, (w, h): (u32, u32)) -> Option<Value> {
     }))
 }
 
+/// Doigts de l'onglet (0.56) → `Input.dispatchTouchEvent` : la page défile, lance son inertie et
+/// reçoit ses évènements tactiles comme sur un téléphone. `pts` : doigts encore posés ; « fin » et
+/// « annule » n'en portent aucun. `at` : horodatage de l'évènement (secondes depuis 1970).
+fn touch(v: &Value, (w, h): (u32, u32), at: f64) -> Option<Value> {
+    let kind = match v["e"].as_str()? {
+        "debut" => "touchStart",
+        "bouge" => "touchMove",
+        "fin" => "touchEnd",
+        "annule" => "touchCancel",
+        _ => return None,
+    };
+    let mut points = Vec::new();
+    if matches!(kind, "touchStart" | "touchMove") {
+        for p in v["pts"].as_array()?.iter().take(5) {
+            points.push(json!({
+                "x": p["x"].as_f64()?.clamp(0.0, w as f64),
+                "y": p["y"].as_f64()?.clamp(0.0, h as f64),
+                "id": p["id"].as_i64()?.clamp(0, 1_000_000),
+            }));
+        }
+        if points.is_empty() {
+            return None;
+        }
+    }
+    Some(json!({ "type": kind, "touchPoints": points, "timestamp": at }))
+}
+
 /// Molette → `Input.dispatchMouseEvent` de type mouseWheel.
 fn wheel(v: &Value, (w, h): (u32, u32)) -> Option<Value> {
     let x = v["x"].as_f64()?.clamp(0.0, w as f64);
@@ -863,11 +890,15 @@ struct Browser {
     #[cfg(not(unix))]
     video: Option<()>,
     sound: bool,
+    /// Doigts (0.56) : écran tactile déclaré à la page ; horloge du geste en cours (instant de
+    /// l'onglet en ms, même instant à la Gate en s depuis 1970).
+    touch: bool,
+    touch_clock: (f64, f64),
 }
 
 impl Browser {
     fn new(cdp: Arc<Cdp>, size: (u32, u32), asked: Arc<AtomicBool>) -> Self {
-        Browser { cdp, size, page: String::new(), session: String::new(), asked, video: None, sound: false }
+        Browser { cdp, size, page: String::new(), session: String::new(), asked, video: None, sound: false, touch: false, touch_clock: (0.0, 0.0) }
     }
 
     /// Montre la page à la taille de l'onglet : fenêtre de Chromium et zone capturée (vidéo), ou
@@ -997,6 +1028,23 @@ impl Browser {
             "souris" => {
                 if let Some(p) = mouse(&v, self.size) {
                     self.send("Input.dispatchMouseEvent", p).await;
+                }
+            }
+            "doigt" => {
+                if !self.touch {
+                    self.touch = true;
+                    self.send("Emulation.setTouchEmulationEnabled", json!({ "enabled": true, "maxTouchPoints": 5 })).await;
+                }
+                // Horodatage d'après l'onglet : la vitesse du geste (inertie) ne dépend pas du réseau.
+                let tab = v["ms"].as_f64().unwrap_or(0.0);
+                let now = chrono::Utc::now().timestamp_micros() as f64 / 1e6;
+                if v["e"] == "debut" {
+                    self.touch_clock = (tab, now);
+                }
+                let (tab0, at0) = self.touch_clock;
+                let at = at0 + ((tab - tab0) / 1000.0).clamp(0.0, 600.0);
+                if let Some(p) = touch(&v, self.size, at.min(now + 1.0)) {
+                    self.send("Input.dispatchTouchEvent", p).await;
                 }
             }
             "molette" => {
@@ -1807,6 +1855,18 @@ mod tests {
         assert_eq!(address("   "), None);
         assert_eq!(address("météo à Nantes").as_deref(), Some("https://duckduckgo.com/?q=m%C3%A9t%C3%A9o+%C3%A0+Nantes"));
         assert_eq!(address("localhost").as_deref(), Some("https://duckduckgo.com/?q=localhost"));
+    }
+
+    #[test]
+    fn doigts_de_l_onglet() {
+        let s = (1000, 800);
+        let t = touch(&json!({ "e": "debut", "pts": [{ "id": 3, "x": 2000, "y": -5 }] }), s, 12.5).unwrap();
+        assert_eq!(t, json!({ "type": "touchStart", "touchPoints": [{ "x": 1000.0, "y": 0.0, "id": 3 }], "timestamp": 12.5 }));
+        let pts: Vec<Value> = (0..9).map(|i| json!({ "id": i, "x": 1, "y": 1 })).collect();
+        assert_eq!(touch(&json!({ "e": "bouge", "pts": pts }), s, 0.0).unwrap()["touchPoints"].as_array().unwrap().len(), 5);
+        assert_eq!(touch(&json!({ "e": "fin", "pts": [{ "id": 1, "x": 1, "y": 1 }] }), s, 0.0).unwrap()["touchPoints"], json!([]));
+        assert!(touch(&json!({ "e": "bouge", "pts": [] }), s, 0.0).is_none());
+        assert!(touch(&json!({ "e": "pince" }), s, 0.0).is_none());
     }
 
     #[test]

@@ -300,32 +300,36 @@ canvas.addEventListener('wheel', (e) => {
 }, { passive: false });
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
-// Doigt : un appui bref clique, un glissement fait défiler. Le clavier de l'écran ne s'ouvre que
-// si l'appui a mis le focus dans un champ de la page (la Gate répond « champ », 0.55.1), ou par
-// le bouton Clavier.
-let touch = null;
+// Doigts (0.56) : envoyés tels quels au Chromium de la Gate, déclaré tactile ; la page défile au
+// doigt avec son inertie, dans les deux sens, et reçoit ses évènements tactiles. Après un appui
+// bref, le clavier de l'écran ne s'ouvre que si le focus est dans un champ de la page (la Gate
+// répond « champ », 0.55.1), ou par le bouton Clavier.
+const fingersDown = new Map();
+let gesture = null;
+const touchPoints = () => [...fingersDown.entries()].map(([id, p]) => ({ id, x: p.x, y: p.y }));
 function touchStart(e) {
-  touch = { x: e.clientX, y: e.clientY, moved: false, p: point(e) };
+  e.preventDefault();
+  try { canvas.setPointerCapture(e.pointerId); } catch {}
+  const first = fingersDown.size === 0;
+  fingersDown.set(e.pointerId, point(e));
+  if (first) gesture = { x: e.clientX, y: e.clientY, at: e.timeStamp, tap: true };
+  else if (gesture) gesture.tap = false;
+  send({ t: 'doigt', e: first ? 'debut' : 'bouge', ms: e.timeStamp, pts: touchPoints() });
 }
 function touchMove(e) {
-  if (!touch) return;
-  const dx = touch.x - e.clientX;
-  const dy = touch.y - e.clientY;
-  if (Math.abs(dx) + Math.abs(dy) > 6) touch.moved = true;
-  if (touch.moved) {
-    send({ t: 'molette', ...touch.p, dx, dy, m: 0 });
-    touch.x = e.clientX;
-    touch.y = e.clientY;
-  }
+  if (!fingersDown.has(e.pointerId)) return;
+  fingersDown.set(e.pointerId, point(e));
+  if (gesture && Math.abs(gesture.x - e.clientX) + Math.abs(gesture.y - e.clientY) > 8) gesture.tap = false;
+  send({ t: 'doigt', e: 'bouge', ms: e.timeStamp, pts: touchPoints() });
 }
-function touchEnd() {
-  if (touch && !touch.moved) {
-    send({ t: 'souris', e: 'bas', ...touch.p, b: 0, bs: 1, n: 1, m: 0 });
-    send({ t: 'souris', e: 'haut', ...touch.p, b: 0, bs: 0, n: 1, m: 0 });
-    send({ t: 'champ' });
-  }
-  touch = null;
+function touchEnd(e, cancel) {
+  if (!fingersDown.delete(e.pointerId)) return;
+  if (fingersDown.size) { send({ t: 'doigt', e: 'bouge', ms: e.timeStamp, pts: touchPoints() }); return; }
+  send({ t: 'doigt', e: cancel ? 'annule' : 'fin', ms: e.timeStamp });
+  if (!cancel && gesture && gesture.tap && e.timeStamp - gesture.at < 800) send({ t: 'champ' });
+  gesture = null;
 }
+canvas.addEventListener('pointercancel', (e) => { if (e.pointerType === 'touch') touchEnd(e, true); });
 
 // ---------- Clavier et presse-papiers ----------
 
