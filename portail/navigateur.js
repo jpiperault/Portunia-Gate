@@ -253,14 +253,14 @@ async function connect() {
     } else if (msg.t === 'ferme') {
       closedByServer = true;
       clearInterval(warnTimer);
-      showNotice(T('Browser closed', 'Navigateur fermé'), msg.raison || '', [[T('Reopen', 'Rouvrir'), connect, true], [T('My servers', 'Mes serveurs'), () => { location.href = '/?accueil'; }]]);
+      showNotice(T('Browser closed', 'Navigateur fermé'), msg.raison || '', [[T('Reopen', 'Rouvrir'), connect, true], [T('My servers', 'Mes serveurs'), () => Espace.home()]]);
     }
   });
   ws.addEventListener('close', (e) => {
     if (closedByServer) return;
     clearInterval(warnTimer);
     const text = e.code === 1006 ? T('Connection lost, or web session expired.', 'Connexion perdue, ou session web expirée.') : T('The connection to the Gate is closed.', 'La connexion à la Gate est fermée.');
-    showNotice(T('Browser closed', 'Navigateur fermé'), text, [[T('Reopen', 'Rouvrir'), connect, true], [T('My servers', 'Mes serveurs'), () => { location.href = '/?accueil'; }]]);
+    showNotice(T('Browser closed', 'Navigateur fermé'), text, [[T('Reopen', 'Rouvrir'), connect, true], [T('My servers', 'Mes serveurs'), () => Espace.home()]]);
   });
 }
 
@@ -386,7 +386,7 @@ $('avancer').addEventListener('click', () => send({ t: 'avancer' }));
 $('recharger').addEventListener('click', () => send({ t: 'recharger' }));
 $('fermer').addEventListener('click', () => {
   send({ t: 'fermer' });
-  setTimeout(() => { window.close(); location.href = '/?accueil'; }, 200);
+  setTimeout(() => { if (!Espace.closed()) location.href = '/?accueil'; }, 200);
 });
 
 connect();

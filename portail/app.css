@@ -143,3 +143,58 @@ input.code { letter-spacing: .3em; font-family: var(--mono); }
 #fichiers-liste .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #fichiers-liste .state { color: var(--muted); white-space: nowrap; }
 .desktop.drop { outline: 3px dashed var(--accent); outline-offset: -6px; }
+
+/* Espace de travail (Gate 0.58) : serveurs à gauche, sessions en onglets dans la page. */
+.app:has(> .espace) { height: 100%; display: flex; flex-direction: column; }
+.app:has(> .espace) > .top { position: static; }
+.espace { flex: 1; min-height: 0; display: flex; }
+.rail { flex: 0 0 250px; display: flex; flex-direction: column; gap: 10px; padding: 12px 8px; background: var(--card); border-right: 1px solid var(--line); min-height: 0; }
+.rail > input[type=search] { margin: 0 4px; }
+.rail-liste { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 1px; }
+.rail-dossier { font-size: 11px; font-weight: 600; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); padding: 10px 10px 4px; }
+.rail-srv { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 36px; padding: 6px 10px; border: 0; border-radius: 8px; background: transparent; text-align: left; font-size: 13px; }
+.rail-srv:hover:not(:disabled) { background: var(--bg); }
+.rail-srv.on { background: var(--rdp-bg); font-weight: 600; }
+.rail-srv:disabled { opacity: .5; cursor: not-allowed; }
+.rail-srv .tag { flex: none; }
+.rail-nom { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rail-apart { color: var(--muted); font-size: 12px; }
+.point { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--ok); }
+.rail-pied { border-top: 1px solid var(--line); padding-top: 8px; }
+.compte { flex: none; min-width: 20px; padding: 1px 6px; border-radius: 10px; background: var(--warn); color: #fff; font-size: 11px; font-weight: 700; text-align: center; }
+.zone { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.onglets { display: flex; align-items: flex-end; gap: 2px; padding: 6px 8px 0; background: var(--bg); border-bottom: 1px solid var(--line); overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; flex: none; }
+.onglet { flex: none; display: flex; align-items: center; max-width: 260px; border: 1px solid transparent; border-bottom: 0; border-radius: 9px 9px 0 0; color: var(--muted); }
+.onglet.on { background: var(--card); border-color: var(--line); color: var(--text); margin-bottom: -1px; padding-bottom: 1px; }
+.onglet.second { background: var(--card); color: var(--text); }
+.onglet-btn { display: flex; align-items: center; gap: 7px; min-width: 0; min-height: 36px; padding: 6px 6px 6px 12px; border: 0; background: transparent; font-size: 13px; white-space: nowrap; }
+.onglet-nom { overflow: hidden; text-overflow: ellipsis; }
+.onglet.on .onglet-btn { font-weight: 600; }
+.onglet:first-child .onglet-btn { padding-right: 12px; }
+.onglet-action { flex: none; width: 26px; height: 26px; margin-right: 2px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font-size: 15px; line-height: 1; }
+.onglet-action:hover { background: var(--bg); color: var(--text); }
+.onglets > .grow { flex: 1; }
+.cote-btn { margin: 0 0 5px 6px; padding: 5px 10px; }
+.panneaux { flex: 1; min-height: 0; position: relative; background: var(--card); }
+.panneau { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; visibility: hidden; background: var(--card); }
+.panneau.on { visibility: visible; }
+section.panneau { overflow-y: auto; background: var(--bg); }
+.panneaux.cote .panneau.on, .panneaux.cote .panneau.second { visibility: visible; width: calc(50% - 3px); }
+.panneaux.cote .panneau.second { left: auto; right: 0; }
+.panneaux.cote::after { content: ''; position: absolute; top: 0; bottom: 0; left: calc(50% - 3px); width: 6px; background: var(--line); }
+@media (max-width: 760px) {
+  .rail { display: none; }
+  .espace { flex-direction: column; }
+  .onglets { order: 2; border-top: 1px solid var(--line); border-bottom: 0; padding: 4px 6px calc(4px + env(safe-area-inset-bottom, 0px)); align-items: center; }
+  .onglet, .onglet.on { border-radius: 8px; border: 1px solid var(--line); margin: 0; padding: 0; }
+  .onglet.on { background: var(--text); color: var(--card); }
+  .onglet.on .onglet-action { color: var(--card); }
+  .onglet-btn { min-height: 40px; }
+  .cote-btn { display: none; }
+  .panneaux.cote .panneau.on { width: 100%; }
+  .panneaux.cote .panneau.second:not(.on) { visibility: hidden; }
+  .panneaux.cote::after { display: none; }
+}
+
+/* Page de session dans un onglet de l'espace : pas de « Mes serveurs » (l'onglet Accueil y est). */
+.cadre .sbar a[href="/?accueil"] { display: none; }

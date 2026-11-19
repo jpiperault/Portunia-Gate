@@ -274,6 +274,53 @@ function approvalPanel(info, reload) {
       ...rows, ...recent));
 }
 
+// ---------- Espace de travail (Gate 0.58) ----------
+//
+// Tout dans la même fenêtre : un serveur s'ouvre dans un onglet de cette page (cadre de la même
+// origine) ; changer d'onglet ne coupe pas la session. Les interfaces web relayées s'ouvrent à
+// part (A1 : dans un cadre, une page relayée atteindrait les autres sessions ouvertes).
+
+const SAVED = 'portunia-gate-espace';
+const pageOf = (s) => `/${s.protocole === 'rdp' ? 'bureau' : s.protocole === 'sortie' ? 'navigateur' : WEB.includes(s.protocole) ? 'web' : 'session'}/${encodeURIComponent(s.nom)}`;
+// Application Android sans l'écran gardé allumé pour l'espace (avant Portunia 0.96.1) : pages entières.
+const wholePages = () => !!window.PortuniaGateApp && typeof window.PortuniaGateApp.ecran !== 'function';
+const workspace = { tabs: [], active: 'accueil', previous: null, split: false, wake: null };
+
+function saveTabs() {
+  try { sessionStorage.setItem(SAVED, JSON.stringify({ tabs: workspace.tabs.map((t) => t.nom), active: workspace.active })); } catch { /* stockage refusé */ }
+}
+function savedTabs() {
+  try { return JSON.parse(sessionStorage.getItem(SAVED) || 'null'); } catch { return null; }
+}
+function forgetTabs() {
+  for (const t of workspace.tabs) t.frame?.remove();
+  workspace.tabs = [];
+  workspace.active = 'accueil';
+  try { sessionStorage.removeItem(SAVED); } catch { /* stockage refusé */ }
+}
+
+// Écran gardé allumé tant qu'une session est ouverte (navigateur, ou application Android).
+function keepAwake() {
+  const on = workspace.tabs.length > 0;
+  try { window.PortuniaGateApp?.ecran?.(on); } catch { /* application ancienne */ }
+  if (on && !workspace.wake && navigator.wakeLock && document.visibilityState === 'visible') {
+    navigator.wakeLock.request('screen').then((l) => { workspace.wake = l; l.addEventListener('release', () => { workspace.wake = null; }); }).catch(() => {});
+  } else if (!on && workspace.wake) {
+    workspace.wake.release().catch(() => {});
+    workspace.wake = null;
+  }
+}
+document.addEventListener('visibilitychange', keepAwake);
+
+// Messages des pages de session (espace.js) : « fermer » ferme leur onglet, « accueil » y revient.
+window.addEventListener('message', (e) => {
+  if (e.origin !== location.origin || !e.data || typeof e.data.espace !== 'string') return;
+  const tab = workspace.tabs.find((t) => t.frame && t.frame.contentWindow === e.source);
+  if (!tab) return;
+  if (e.data.espace === 'fermer') workspace.close(tab.nom);
+  else if (e.data.espace === 'accueil') workspace.show('accueil');
+});
+
 async function home(state) {
   let data;
   try {
@@ -289,55 +336,196 @@ async function home(state) {
   clearInterval(countdown);
   countdown = setInterval(() => {
     timer.textContent = sessionText();
-    if (Date.parse(data.expire) <= Date.now()) start();
+    if (Date.parse(data.expire) <= Date.now()) { forgetTabs(); start(); }
   }, 30000);
-  const logout = h('button', { class: 'btn', type: 'button', onclick: async () => { await api('POST', '/api/deconnexion').catch(() => {}); start(); } }, T('Sign out', 'Se déconnecter'));
+  const logout = h('button', { class: 'btn', type: 'button', onclick: async () => {
+    if (workspace.tabs.length && !confirm(T('Sign out and close the open sessions?', 'Se déconnecter et fermer les sessions ouvertes ?'))) return;
+    forgetTabs();
+    await api('POST', '/api/deconnexion').catch(() => {});
+    start();
+  } }, T('Sign out', 'Se déconnecter'));
+
+  const byName = new Map(data.serveurs.map((s) => [s.nom, s]));
+  const strip = h('div', { class: 'onglets', role: 'tablist', 'aria-label': T('Open tabs', 'Onglets ouverts') });
+  const panes = h('div', { class: 'panneaux' });
+  const rail = h('nav', { class: 'rail-liste', 'aria-label': T('Servers', 'Serveurs') });
+  const homeTab = h('button', { class: 'onglet-btn', type: 'button', role: 'tab', onclick: () => workspace.show('accueil') },
+    h('span', { 'aria-hidden': 'true' }, '⌂'), T('Home', 'Accueil'));
+  const splitBtn = h('button', { class: 'btn cote-btn', type: 'button', title: T('Show two sessions side by side', 'Afficher deux sessions côte à côte'), onclick: () => {
+    workspace.split = !workspace.split;
+    if (workspace.active === 'accueil' && workspace.tabs.length) workspace.active = workspace.tabs[0].nom;
+    workspace.render();
+  } }, T('Side by side', 'Côte à côte'));
+
+  // Page d'accueil de l'espace : cartes des serveurs, demandes d'accès, RDP natif.
   const search = h('input', { type: 'search', placeholder: T('Search for a server', 'Rechercher un serveur'), 'aria-label': T('Search for a server', 'Rechercher un serveur') });
   const grid = h('div', { class: 'grid' });
   const count = h('span', { class: 'who' });
-  const render = () => {
+  const railSearch = h('input', { type: 'search', placeholder: T('Search', 'Rechercher'), 'aria-label': T('Search for a server', 'Rechercher un serveur') });
+  const description = (s) => (!s.indisponible ? null : s.indisponible)
+    ?? (s.description ? s.description
+    : WEB.includes(s.protocole) ? T('Web interface in a separate tab, through the Gate; pages visited are logged', 'Interface web dans un onglet à part, par la Gate ; pages visitées journalisées')
+    : s.protocole === 'sortie' ? T('Browse the Internet from the Gate; sites visited are logged', 'Naviguer sur Internet depuis la Gate ; sites visités journalisés')
+    : s.protocole === 'rdp' && s.mode === 'coffre' ? T('Remote Desktop; signed in by the Gate', 'Bureau à distance ; session ouverte par la Gate')
+    : s.protocole === 'rdp' && s.mode === 'rebond' ? T('Remote Desktop, not recorded; Windows credentials asked', 'Bureau à distance, non enregistré ; identifiants Windows demandés')
+    : s.protocole === 'rdp' ? T('Remote Desktop; Windows credentials asked', 'Bureau à distance ; identifiants Windows demandés')
+    : s.mode === 'enregistre' ? T('Your credentials will be asked in the terminal', 'Vos identifiants seront demandés dans le terminal') : T('Terminal', 'Terminal'));
+  const matches = (s, q) => !q || s.nom.toLowerCase().includes(q) || s.dossier.toLowerCase().includes(q) || (s.description || '').toLowerCase().includes(q);
+  const folders = (list) => [...new Set(list.map((s) => s.dossier))].sort((a, b) => a.localeCompare(b));
+  const renderGrid = () => {
     const q = search.value.trim().toLowerCase();
-    const list = data.serveurs.filter((s) => !q || s.nom.toLowerCase().includes(q) || s.dossier.toLowerCase().includes(q) || (s.description || '').toLowerCase().includes(q));
+    const list = data.serveurs.filter((s) => matches(s, q));
     grid.replaceChildren();
-    const folders = [...new Set(list.map((s) => s.dossier))].sort((a, b) => a.localeCompare(b));
-    for (const f of folders) {
+    for (const f of folders(list)) {
       if (f) grid.append(h('div', { class: 'fold' }, f));
       for (const s of list.filter((x) => x.dossier === f)) {
-        const ready = !s.indisponible;
         grid.append(h('button', {
-          class: 'srv', type: 'button', disabled: !ready, title: s.indisponible || T(`Open ${s.nom} in a new tab`, `Ouvrir ${s.nom} dans un nouvel onglet`),
-          onclick: () => window.open(`/${s.protocole === 'rdp' ? 'bureau' : s.protocole === 'sortie' ? 'navigateur' : WEB.includes(s.protocole) ? 'web' : 'session'}/${encodeURIComponent(s.nom)}`, '_blank', 'noopener'),
+          class: 'srv', type: 'button', disabled: !!s.indisponible, title: s.indisponible || (WEB.includes(s.protocole) ? T(`Open ${s.nom} in a new tab`, `Ouvrir ${s.nom} dans un nouvel onglet`) : T(`Open ${s.nom}`, `Ouvrir ${s.nom}`)),
+          onclick: () => workspace.open(s),
         },
           h('b', {}, s.nom),
           h('span', { class: 'tags' }, h('span', { class: `tag ${s.protocole}` }, s.protocole.toUpperCase()), h('span', { class: `tag${s.mode === 'rebond' ? ' plain' : ''}` }, MODES[s.mode] || s.mode)),
-          h('small', {}, !ready ? s.indisponible
-            : s.description ? s.description
-            : WEB.includes(s.protocole) ? T('Web interface in a tab, through the Gate; pages visited are logged', 'Interface web dans un onglet, par la Gate ; pages visitées journalisées')
-            : s.protocole === 'sortie' ? T('Browse the Internet in a tab, from the Gate; sites visited are logged', 'Naviguer sur Internet dans un onglet, depuis la Gate ; sites visités journalisés')
-            : s.protocole === 'rdp' && s.mode === 'coffre' ? T('Remote Desktop in a tab; signed in by the Gate', 'Bureau à distance dans un onglet ; session ouverte par la Gate')
-            : s.protocole === 'rdp' && s.mode === 'rebond' ? T('Remote Desktop in a tab, not recorded; Windows credentials asked', 'Bureau à distance dans un onglet, non enregistré ; identifiants Windows demandés')
-            : s.protocole === 'rdp' ? T('Remote Desktop in a tab; Windows credentials asked', 'Bureau à distance dans un onglet ; identifiants Windows demandés')
-            : s.mode === 'enregistre' ? T('Your credentials will be asked in the terminal', 'Vos identifiants seront demandés dans le terminal') : T('Open in a tab of this browser', 'Ouvrir dans un onglet de ce navigateur'))));
+          h('small', {}, description(s))));
       }
     }
     if (!list.length) grid.append(h('p', { class: 'empty' }, q ? T('No matching server.', 'Aucun serveur ne correspond.') : T('No server is allowed for you at the moment.', 'Aucun serveur ne vous est autorisé en ce moment.')));
     count.textContent = T(`${data.serveurs.length} server(s) allowed at the moment`, `${data.serveurs.length} serveur(s) autorisé(s) en ce moment`);
   };
-  search.addEventListener('input', render);
-  render();
-  // Entrée RDP native ouverte et serveurs accessibles ainsi : panneau d'aide (Gate 0.34).
+  const renderRail = () => {
+    const q = railSearch.value.trim().toLowerCase();
+    const list = data.serveurs.filter((s) => matches(s, q));
+    rail.replaceChildren();
+    for (const f of folders(list)) {
+      if (f) rail.append(h('div', { class: 'rail-dossier' }, f));
+      for (const s of list.filter((x) => x.dossier === f)) {
+        const open = workspace.tabs.some((t) => t.nom === s.nom);
+        rail.append(h('button', {
+          class: `rail-srv${workspace.active === s.nom ? ' on' : ''}`, type: 'button', disabled: !!s.indisponible, title: s.indisponible || description(s),
+          onclick: () => workspace.open(s),
+        }, h('span', { class: `tag ${s.protocole}` }, s.protocole.toUpperCase()), h('span', { class: 'rail-nom' }, s.nom),
+          WEB.includes(s.protocole) ? h('span', { class: 'rail-apart', title: T('Opens in a separate tab', 'S\'ouvre dans un onglet à part'), 'aria-hidden': 'true' }, '↗') : null,
+          open ? h('span', { class: 'point', title: T('Open session', 'Session ouverte') }) : null));
+      }
+    }
+  };
+  search.addEventListener('input', renderGrid);
+  railSearch.addEventListener('input', renderRail);
+  renderGrid();
+
+  workspace.open = (s) => {
+    if (s.indisponible) return;
+    const url = pageOf(s);
+    if (WEB.includes(s.protocole)) { window.open(url, '_blank', 'noopener'); return; }
+    if (wholePages()) { location.href = url; return; }
+    if (!workspace.tabs.some((t) => t.nom === s.nom)) workspace.tabs.push({ nom: s.nom, protocole: s.protocole, url, frame: null });
+    workspace.show(s.nom);
+  };
+  workspace.show = (nom) => {
+    if (nom !== workspace.active) workspace.previous = workspace.active;
+    workspace.active = nom;
+    workspace.render();
+    const tab = workspace.tabs.find((t) => t.nom === nom);
+    if (tab?.frame) setTimeout(() => { try { tab.frame.contentWindow.focus(); } catch { /* cadre en chargement */ } });
+  };
+  workspace.close = (nom) => {
+    const i = workspace.tabs.findIndex((t) => t.nom === nom);
+    if (i < 0) return;
+    workspace.tabs[i].frame?.remove();
+    workspace.tabs.splice(i, 1);
+    if (workspace.active === nom) {
+      const prev = workspace.tabs.find((t) => t.nom === workspace.previous);
+      workspace.active = prev ? prev.nom : (workspace.tabs[Math.min(i, workspace.tabs.length - 1)]?.nom || 'accueil');
+    }
+    workspace.render();
+  };
+  workspace.detach = (nom) => {
+    const tab = workspace.tabs.find((t) => t.nom === nom);
+    if (!tab) return;
+    workspace.close(nom);
+    window.open(tab.url, '_blank', 'noopener');
+  };
+  // Cadre créé à la première vue de l'onglet (onglets repris après un rechargement : à la demande).
+  const frameOf = (tab) => {
+    if (!tab.frame) {
+      tab.frame = h('iframe', { class: 'panneau', src: tab.url, title: tab.nom, allow: 'fullscreen; clipboard-read; clipboard-write; autoplay' });
+      tab.frame.allowFullscreen = true;
+      panes.append(tab.frame);
+    }
+    return tab.frame;
+  };
+  workspace.render = () => {
+    const active = workspace.tabs.find((t) => t.nom === workspace.active);
+    if (!active) workspace.active = 'accueil';
+    const other = workspace.split && active ? (workspace.tabs.find((t) => t.nom === workspace.previous && t !== active) || workspace.tabs.filter((t) => t !== active).at(-1)) : null;
+    homeTab.setAttribute('aria-selected', String(workspace.active === 'accueil'));
+    strip.replaceChildren(h('div', { class: `onglet${workspace.active === 'accueil' ? ' on' : ''}` }, homeTab),
+      ...workspace.tabs.map((t) => h('div', { class: `onglet${t === active ? ' on' : ''}${t === other ? ' second' : ''}` },
+        h('button', { class: 'onglet-btn', type: 'button', role: 'tab', 'aria-selected': String(t === active), title: t.nom, onclick: () => workspace.show(t.nom) },
+          h('span', { class: `tag ${t.protocole}` }, t.protocole.toUpperCase()), h('span', { class: 'onglet-nom' }, t.nom)),
+        h('button', { class: 'onglet-action', type: 'button', title: T('Open in a separate tab', 'Ouvrir dans un onglet à part'), 'aria-label': T(`Open ${t.nom} in a separate tab`, `Ouvrir ${t.nom} dans un onglet à part`), onclick: () => workspace.detach(t.nom) }, '↗'),
+        h('button', { class: 'onglet-action', type: 'button', title: T('Close', 'Fermer'), 'aria-label': T(`Close ${t.nom}`, `Fermer ${t.nom}`), onclick: () => workspace.close(t.nom) }, '×'))),
+      h('span', { class: 'grow' }), ...(workspace.tabs.length > 1 ? [splitBtn] : []));
+    splitBtn.classList.toggle('on', workspace.split);
+    const sideBySide = !!other;
+    panes.classList.toggle('cote', sideBySide);
+    homePane.classList.toggle('on', workspace.active === 'accueil');
+    for (const t of workspace.tabs) {
+      if (t === active || t === other) frameOf(t);
+      t.frame?.classList.toggle('on', t === active);
+      t.frame?.classList.toggle('second', t === other);
+    }
+    renderRail();
+    saveTabs();
+    keepAwake();
+  };
+
   const native = await api('GET', '/api/rdp-natif').catch(() => null);
   const approvals = await api('GET', '/api/approbations').catch(() => null);
   // Application Android (Portunia 0.94) : un approbateur est prévenu des nouvelles demandes.
   if (approvals?.approbateur) {
     try { window.PortuniaGateApp?.approbateur((approvals.a_traiter || []).length); } catch { /* application ancienne */ }
   }
+  const waiting = (approvals?.a_traiter || []).length;
+  // Demandes d'accès : seul ce panneau est rechargé (les sessions ouvertes restent).
+  let approvalSlot = approvals?.a_demander?.length || waiting ? approvalPanel(approvals, () => refreshApprovals()) : h('div');
+  const refreshApprovals = async () => {
+    const a = await api('GET', '/api/approbations').catch(() => null);
+    const next = a?.a_demander?.length || a?.a_traiter?.length ? approvalPanel(a, () => refreshApprovals()) : h('div');
+    approvalSlot.replaceWith(next);
+    approvalSlot = next;
+  };
+  const homePane = h('section', { class: 'panneau accueil' }, h('div', { class: 'home' },
+    h('div', { style: 'display:flex;gap:12px;flex-wrap:wrap;align-items:center' }, search, count),
+    workspace.tabs.length ? null : h('p', { class: 'empty' }, T('A server opens in a tab of this page; your sessions stay connected when you switch tabs.', 'Un serveur s\'ouvre dans un onglet de cette page ; vos sessions restent connectées quand vous changez d\'onglet.')),
+    grid,
+    approvalSlot,
+    native?.actif && native.serveurs.length ? nativePanel(native) : null));
+  panes.append(homePane);
+  const railFoot = h('div', { class: 'rail-pied' },
+    approvals?.a_demander?.length || waiting ? h('button', { class: 'rail-srv', type: 'button', onclick: () => { workspace.show('accueil'); setTimeout(() => document.getElementById('approbations')?.scrollIntoView({ block: 'start' })); } },
+      h('span', { class: 'rail-nom' }, T('Access requests', 'Demandes d\'accès')), waiting ? h('span', { class: 'compte' }, String(waiting)) : null) : null);
+
   app.replaceChildren(
     h('header', { class: 'top' }, brand(state.nom), h('span', { class: 'grow' }), timer, h('span', { class: 'who' }, data.login), langSwitch(), logout),
-    h('section', { class: 'home' }, h('div', { style: 'display:flex;gap:12px;flex-wrap:wrap;align-items:center' }, search, count), grid,
-      approvals?.a_demander?.length || approvals?.a_traiter?.length ? approvalPanel(approvals, () => home(state)) : null,
-      native?.actif && native.serveurs.length ? nativePanel(native) : null));
-  if (location.search.includes('approbations')) document.getElementById('approbations')?.scrollIntoView({ block: 'start' });
+    h('div', { class: 'espace' },
+      h('aside', { class: 'rail' }, railSearch, rail, railFoot),
+      h('div', { class: 'zone' }, strip, panes)));
+
+  // Onglets de cette fenêtre repris après un rechargement : serveurs encore autorisés seulement ;
+  // seul l'onglet affiché se reconnecte tout de suite.
+  const saved = savedTabs();
+  workspace.tabs = [];
+  if (saved && !wholePages()) {
+    for (const nom of saved.tabs || []) {
+      const s = byName.get(nom);
+      if (s && !s.indisponible && !WEB.includes(s.protocole)) workspace.tabs.push({ nom, protocole: s.protocole, url: pageOf(s), frame: null });
+    }
+    workspace.active = workspace.tabs.some((t) => t.nom === saved.active) ? saved.active : 'accueil';
+  } else {
+    workspace.active = 'accueil';
+  }
+  workspace.render();
+  if (location.search.includes('approbations')) { workspace.show('accueil'); document.getElementById('approbations')?.scrollIntoView({ block: 'start' }); }
 }
 
 // ---------- Démarrage ----------

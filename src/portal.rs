@@ -756,22 +756,23 @@ async fn guard(AxState(portal): Ctx, ConnectInfo(peer): ConnectInfo<SocketAddr>,
         return (StatusCode::FORBIDDEN, t!("Access restricted", "Accès restreint")).into_response();
     };
     req.extensions_mut().insert(entry);
+    // Terminal, Bureau à distance et navigateur : ouverts dans un onglet de l'espace de travail du
+    // portail (0.58), donc dans un cadre de la même origine. Jamais les interfaces web relayées
+    // (A1 : une page relayée dans un cadre atteindrait les autres sessions ouvertes).
+    let path = req.uri().path();
+    let framable = ["/session/", "/bureau/", "/navigateur/"].iter().any(|p| path.starts_with(p));
     let mut res = next.run(req).await;
     // Page d'un serveur web relayé : ses propres règles de sécurité, pas celles du portail.
     if res.extensions().get::<crate::webproxy::Proxied>().is_some() {
         return res;
     }
     let h = res.headers_mut();
-    h.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            // 'wasm-unsafe-eval' et data: : le client Bureau à distance (IronRDP) est un module
-            // WebAssembly embarqué dans son script, chargé depuis une adresse data:.
-            "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; \
-             style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
-        ),
-    );
-    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    // 'wasm-unsafe-eval' et data: : le client Bureau à distance (IronRDP) est un module
+    // WebAssembly embarqué dans son script, chargé depuis une adresse data:.
+    const CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://challenges.cloudflare.com; frame-src 'self' https://challenges.cloudflare.com; \
+             style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors ";
+    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_str(&format!("{CSP}{}", if framable { "'self'" } else { "'none'" })).unwrap_or_else(|_| HeaderValue::from_static("default-src 'none'")));
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static(if framable { "SAMEORIGIN" } else { "DENY" }));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     h.insert("permissions-policy", HeaderValue::from_static("camera=(), microphone=(), geolocation=()"));
@@ -1026,6 +1027,7 @@ async fn asset(fichier: String, headers: HeaderMap) -> Response {
         "session.js" => ("text/javascript; charset=utf-8", include_bytes!("../portail/session.js")),
         "assistance.js" => ("text/javascript; charset=utf-8", include_bytes!("../portail/assistance.js")),
         "clavier.js" => ("text/javascript; charset=utf-8", include_bytes!("../portail/clavier.js")),
+        "espace.js" => ("text/javascript; charset=utf-8", include_bytes!("../portail/espace.js")),
         "navigateur.js" => ("text/javascript; charset=utf-8", include_bytes!("../portail/navigateur.js")),
         "xterm.js" => ("text/javascript; charset=utf-8", include_bytes!("../portail/xterm.js")),
         "xterm.css" => ("text/css; charset=utf-8", include_bytes!("../portail/xterm.css")),
