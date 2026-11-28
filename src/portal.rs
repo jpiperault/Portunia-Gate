@@ -388,7 +388,7 @@ pub fn parse_networks(items: &[String]) -> std::result::Result<Vec<String>, Stri
     Ok(out)
 }
 
-async fn read_exposure(state: &State) -> Result<Exposure> {
+pub(crate) async fn read_exposure(state: &State) -> Result<Exposure> {
     let list = |value: Option<serde_json::Value>| -> Vec<String> {
         value.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
     };

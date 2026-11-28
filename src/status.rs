@@ -457,6 +457,24 @@ fn service(id: &str, nom: &str, etat: &str, detail: String) -> Value {
     json!({ "id": id, "nom": nom, "etat": etat, "detail": detail })
 }
 
+/// Ligne « Interfaces web » : portail activé, des interfaces web, et une entrée ouverte sans
+/// domaine des interfaces (elles y partagent alors l'adresse du portail).
+fn shared_web(enabled: bool, web: i64, external: bool, internal: bool) -> Option<String> {
+    if !enabled || web == 0 || !(external || internal) {
+        return None;
+    }
+    let entry = match (external, internal) {
+        (true, true) => t!("both entries", "les deux entrées"),
+        (true, false) => t!("the external entry", "l'entrée externe"),
+        _ => t!("the internal entry", "l'entrée interne"),
+    };
+    let flag = if external { "--web-domain" } else { "--internal-web-domain" };
+    Some(t!(
+        format!("{web} on the portal's address ({entry}): set a domain (portal set {flag})"),
+        format!("{web} à l'adresse du portail ({entry}) : réglez un domaine (portal set {flag})")
+    ))
+}
+
 fn duration_text(secs: u64) -> String {
     let (d, h, m) = (secs / 86400, secs % 86400 / 3600, secs % 3600 / 60);
     if d > 0 {
@@ -547,6 +565,15 @@ pub async fn report(state: &State, service_side: bool, check_update: bool) -> Re
                 raise(1, t!(format!("Relay {name} not connected"), format!("Relais {name} non connecté")), &mut alerts);
             }
             services.push(service("relais", &t!(format!("Relay {name}"), format!("Relais {name}")), if up { "ok" } else { "alerte" }, if up { t!("connected", "connecté").into() } else { r["erreur"].as_str().unwrap_or(t!("not connected", "non connecté")).to_string() }));
+        }
+    }
+
+    // Interfaces web du portail sans hôte à elles (A1) : signalé, sans changer le niveau.
+    if let (Ok(p), Ok(e)) = (crate::portal::settings(state).await, crate::portal::read_exposure(state).await) {
+        let web: i64 = sqlx::query_scalar("SELECT count(*) FROM targets WHERE protocole IN ('http', 'https')").fetch_one(db).await.unwrap_or(0);
+        let external = e.mode != crate::portal::Mode::Internal;
+        if let Some(detail) = shared_web(p.enabled, web, external && e.web_domain.is_empty(), e.internal_open() && e.internal_web_domain.is_empty()) {
+            services.push(service("interfaces_web", t!("Web interfaces", "Interfaces web"), "info", detail));
         }
     }
 
@@ -693,6 +720,15 @@ pub fn human(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interfaces_web_sans_domaine() {
+        assert_eq!(shared_web(false, 3, true, true), None, "portail coupé");
+        assert_eq!(shared_web(true, 0, true, true), None, "aucune interface web");
+        assert_eq!(shared_web(true, 3, false, false), None, "domaine réglé partout");
+        assert!(shared_web(true, 3, true, false).unwrap().starts_with("3 "));
+        assert_ne!(shared_web(true, 1, true, true), shared_web(true, 1, false, true));
+    }
 
     #[test]
     fn mesures() {
