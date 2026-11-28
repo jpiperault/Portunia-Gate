@@ -270,6 +270,11 @@ pub struct Exposure {
     pub internal_networks: Vec<String>,
     /// Mode Cloudflare : voisins dont cloudflared peut venir, en plus de la machine elle-même.
     pub tunnel_peers: Vec<String>,
+    /// Domaine des interfaces web de l'entrée externe (« web.acme.fr ») : chacune a alors son
+    /// hôte, donc son origine (A1). Vide : sous /web/<nom>, sur l'origine du portail.
+    pub web_domain: String,
+    /// Même réglage pour l'entrée interne.
+    pub internal_web_domain: String,
 }
 
 fn listed(list: &[String], ip: IpAddr) -> bool {
@@ -287,6 +292,29 @@ impl Exposure {
     /// L'entrée interne est-elle ouverte (seule, en mode interne, ou avec une entrée externe) ?
     pub fn internal_open(&self) -> bool {
         self.internal || self.mode == Mode::Internal
+    }
+
+    /// Domaine des interfaces web de cette entrée (vide : aucun).
+    pub fn web_domain_for(&self, entry: Entry) -> &str {
+        match entry {
+            Entry::Internal => &self.internal_web_domain,
+            Entry::External => &self.web_domain,
+        }
+    }
+
+    /// Étiquette d'une interface web si `host` est l'un de ses hôtes (« vc-3fa9c1d2.web.acme.fr »).
+    pub fn web_label(&self, host: &str) -> Option<String> {
+        let host = host.to_ascii_lowercase();
+        // Port retiré (jamais d'adresse IPv6 ici : un hôte d'interface est un nom).
+        let host = host.rsplit_once(':').filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit())).map_or(host.as_str(), |(h, _)| h);
+        [&self.web_domain, &self.internal_web_domain]
+            .into_iter()
+            .filter(|d| !d.is_empty())
+            .find_map(|d| host.strip_suffix(d.as_str())?.strip_suffix('.'))
+            // Forme de `webproxy::host_label` : un autre nom du même domaine (le portail
+            // lui-même, parfois) n'est jamais pris pour une interface.
+            .filter(|label| !label.contains('.') && label.rsplit_once('-').is_some_and(|(name, id)| !name.is_empty() && id.len() == 8 && id.chars().all(|c| c.is_ascii_hexdigit())))
+            .map(str::to_owned)
     }
 
     /// Par quelle entrée cette adresse joint-elle le portail (aucune : refusée) ? `tls` : par
@@ -380,6 +408,8 @@ async fn read_exposure(state: &State) -> Result<Exposure> {
         internal: model::setting(&state.db, "portail_interne").await?.and_then(|v| v.as_bool()).unwrap_or(false),
         internal_networks,
         tunnel_peers: state.config.portal_tunnel_peers.clone(),
+        web_domain: text_setting(state, "portail_web_domaine", "").await?,
+        internal_web_domain: text_setting(state, "portail_interne_web_domaine", "").await?,
     })
 }
 
@@ -749,6 +779,14 @@ fn client_ip(portal: &Portal, peer: SocketAddr, headers: &HeaderMap) -> String {
     exposure(&portal.state).real_ip(portal.tls, peer.ip().to_canonical(), headers).to_string()
 }
 
+/// Hôte demandé par le navigateur, port compris (en-tête Host, ou adresse de la requête en HTTP/2).
+fn request_host(req: &axum::extract::Request) -> String {
+    match req.headers().get(header::HOST).and_then(|v| v.to_str().ok()) {
+        Some(h) => h.to_string(),
+        None => req.uri().authority().map(|a| a.as_str().to_string()).unwrap_or_default(),
+    }
+}
+
 /// En-têtes de sécurité sur toutes les réponses ; ce que le mode d'exposition n'admet pas est refusé.
 async fn guard(AxState(portal): Ctx, ConnectInfo(peer): ConnectInfo<SocketAddr>, mut req: axum::extract::Request, next: Next) -> Response {
     let entry = if portal.relayed { Some(Entry::External) } else { exposure(&portal.state).entry(portal.tls, peer.ip().to_canonical()) };
@@ -756,6 +794,10 @@ async fn guard(AxState(portal): Ctx, ConnectInfo(peer): ConnectInfo<SocketAddr>,
         return (StatusCode::FORBIDDEN, t!("Access restricted", "Accès restreint")).into_response();
     };
     req.extensions_mut().insert(entry);
+    // Hôte propre à une interface web (A1) : rien du portail n'y est servi, ni page ni API.
+    if let Some(label) = exposure(&portal.state).web_label(&request_host(&req)) {
+        return web_host(&portal, peer, entry, &label, req).await;
+    }
     // Terminal, Bureau à distance et navigateur : ouverts dans un onglet de l'espace de travail du
     // portail (0.58), donc dans un cadre de la même origine. Jamais les interfaces web relayées
     // (A1 : une page relayée dans un cadre atteindrait les autres sessions ouvertes).
@@ -1108,16 +1150,22 @@ async fn web_session_quiet(portal: &Portal, headers: &HeaderMap, s: &Settings) -
 
 async fn web_session_touch(portal: &Portal, headers: &HeaderMap, s: &Settings, touch: bool) -> Result<Option<WebSession>> {
     let Some(token) = cookie_token(headers) else { return Ok(None) };
+    web_session_hash(portal, &sha256_hex(token.as_bytes()), s, touch).await
+}
+
+/// Session désignée par l'empreinte de son cookie (hôte d'une interface web : le cookie du
+/// portail n'y existe pas, la clé de l'interface garde cette empreinte).
+async fn web_session_hash(portal: &Portal, hash: &str, s: &Settings, touch: bool) -> Result<Option<WebSession>> {
     let db = &portal.state.db;
     let row: Option<(Uuid, DateTime<Utc>, DateTime<Utc>, DateTime<Utc>, Option<Uuid>)> =
         sqlx::query_as("SELECT user_id, expires_at, last_seen, created_at, appareil FROM web_sessions WHERE token_hash = $1")
-            .bind(sha256_hex(token.as_bytes()))
+            .bind(hash)
             .fetch_optional(db)
             .await?;
     let Some((user_id, expires, last_seen, created, device)) = row else { return Ok(None) };
     let idle = Utc::now() - last_seen > chrono::Duration::minutes(s.idle_min);
     if expires < Utc::now() || idle || !s.enabled {
-        sqlx::query("DELETE FROM web_sessions WHERE token_hash = $1").bind(sha256_hex(token.as_bytes())).execute(db).await?;
+        sqlx::query("DELETE FROM web_sessions WHERE token_hash = $1").bind(hash).execute(db).await?;
         return Ok(None);
     }
     let Some(user) = model::user_by_id(db, user_id).await?.filter(|u| !u.disabled) else { return Ok(None) };
@@ -1125,12 +1173,9 @@ async fn web_session_touch(portal: &Portal, headers: &HeaderMap, s: &Settings, t
         return Ok(None);
     }
     if touch {
-        sqlx::query("UPDATE web_sessions SET last_seen = now() WHERE token_hash = $1")
-            .bind(sha256_hex(token.as_bytes()))
-            .execute(db)
-            .await?;
+        sqlx::query("UPDATE web_sessions SET last_seen = now() WHERE token_hash = $1").bind(hash).execute(db).await?;
     }
-    Ok(Some(WebSession { user, token_hash: sha256_hex(token.as_bytes()), expires, created, device }))
+    Ok(Some(WebSession { user, token_hash: hash.to_string(), expires, created, device }))
 }
 
 pub(crate) async fn in_group(db: &sqlx::PgPool, user: Uuid, group: &str) -> Result<bool> {
@@ -2230,6 +2275,20 @@ mod tests {
         h
     }
 
+    #[test]
+    fn hote_d_une_interface_web() {
+        let e = Exposure { web_domain: "web.acme.fr".into(), internal_web_domain: "gate.lan".into(), ..Default::default() };
+        assert_eq!(e.web_label("vc-3fa9c1d2.web.acme.fr").as_deref(), Some("vc-3fa9c1d2"));
+        assert_eq!(e.web_label("VC-3FA9C1D2.Web.Acme.fr:8446").as_deref(), Some("vc-3fa9c1d2"));
+        assert_eq!(e.web_label("pare-feu-00ff00ff.gate.lan").as_deref(), Some("pare-feu-00ff00ff"));
+        // Le portail, un voisin, un sous-domaine plus profond, un domaine qui finit pareil.
+        for host in ["acces.gate.lan", "gate.lan", "web.acme.fr", "a.vc-3fa9c1d2.web.acme.fr", "vc-3fa9c1d2.xweb.acme.fr", "vc-3fa9c1dz.web.acme.fr", "-3fa9c1d2.web.acme.fr"] {
+            assert_eq!(e.web_label(host), None, "{host}");
+        }
+        assert_eq!(Exposure::default().web_label("vc-3fa9c1d2.web.acme.fr"), None);
+        assert_eq!(e.web_domain_for(Entry::Internal), "gate.lan");
+    }
+
     fn behind_proxy() -> Exposure {
         Exposure { mode: Mode::Proxy, proxies: vec!["10.0.5.0/24".into()], header: DEFAULT_HEADER.into(), ..Default::default() }
     }
@@ -2337,7 +2396,7 @@ mod tests {
 
 /// Ouverture d'un serveur web : session du portail et règle vérifiées, puis ce navigateur
 /// garde le nom du serveur (cookie) pour les chemins absolus de l'application.
-async fn web_open(AxState(portal): Ctx, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Path(nom): Path<String>) -> Response {
+async fn web_open(AxState(portal): Ctx, ConnectInfo(peer): ConnectInfo<SocketAddr>, axum::Extension(entry): axum::Extension<Entry>, headers: HeaderMap, Path(nom): Path<String>) -> Response {
     let ip = client_ip(&portal, peer, &headers);
     let result = async {
         let state = &portal.state;
@@ -2357,6 +2416,17 @@ async fn web_open(AxState(portal): Ctx, ConnectInfo(peer): ConnectInfo<SocketAdd
             return Ok(err(StatusCode::FORBIDDEN, t!("Server not allowed at the moment", "Serveur non autorisé en ce moment")));
         }
         crate::webproxy::opened(state, &w.user, &target, &format!("{ip} (web)"), "portail").await;
+        // Domaine réglé : l'interface s'ouvre sur son propre hôte, où le cookie du portail
+        // n'existe pas ; un jeton à usage unique y devient sa clé de session (A1).
+        let exposed = exposure(state);
+        let domain = exposed.web_domain_for(entry);
+        if !domain.is_empty() {
+            let ticket = crate::webproxy::new_entry(w.user.id, target.id, &w.token_hash)?;
+            // Même port que le portail (écoute HTTPS sur un autre port que 443).
+            let port = headers.get(header::HOST).and_then(|v| v.to_str().ok()).and_then(|h| h.rsplit_once(':')).map(|(_, p)| p).filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())).map(|p| format!(":{p}")).unwrap_or_default();
+            let to = format!("https://{}.{domain}{port}{}?jeton={ticket}", crate::webproxy::host_label(&target), crate::webproxy::ENTRY_PATH);
+            return Ok((StatusCode::FOUND, [(header::LOCATION, to)]).into_response());
+        }
         let cookie = format!("{}={}; Path=/; HttpOnly; Secure; SameSite=Lax", crate::webproxy::APP_COOKIE, target.name);
         Ok::<_, anyhow::Error>((StatusCode::FOUND, [(header::SET_COOKIE, cookie), (header::LOCATION, format!("/web/{}/", target.name))]).into_response())
     }
@@ -2364,19 +2434,36 @@ async fn web_open(AxState(portal): Ctx, ConnectInfo(peer): ConnectInfo<SocketAdd
     result.unwrap_or_else(internal)
 }
 
+/// Cette entrée a-t-elle un domaine pour les interfaces web (rien n'est alors relayé sur
+/// l'origine du portail) ?
+fn separate_hosts(portal: &Portal, req: &axum::extract::Request) -> bool {
+    req.extensions().get::<Entry>().is_some_and(|e| !exposure(&portal.state).web_domain_for(*e).is_empty())
+}
+
+/// Ancienne adresse d'une interface : renvoyée vers son ouverture.
+fn web_reopen(nom: &str) -> Response {
+    (StatusCode::FOUND, [(header::LOCATION, format!("/web/{nom}"))]).into_response()
+}
+
 async fn web_root(AxState(portal): Ctx, ConnectInfo(peer): ConnectInfo<SocketAddr>, Path(nom): Path<String>, req: axum::extract::Request) -> Response {
+    if separate_hosts(&portal, &req) {
+        return web_reopen(&nom);
+    }
     let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
     web_proxy(&portal, peer, &nom, format!("/{query}"), req).await
 }
 
 async fn web_path(AxState(portal): Ctx, ConnectInfo(peer): ConnectInfo<SocketAddr>, Path((nom, rest)): Path<(String, String)>, req: axum::extract::Request) -> Response {
+    if separate_hosts(&portal, &req) {
+        return if req.method() == axum::http::Method::GET { web_reopen(&nom) } else { err(StatusCode::NOT_FOUND, t!("Page not found", "Page introuvable")) };
+    }
     let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
     web_proxy(&portal, peer, &nom, format!("/{rest}{query}"), req).await
 }
 
 /// Adresse inconnue du portail : chemin absolu du serveur web ouvert dans ce navigateur.
 async fn web_fallback(AxState(portal): Ctx, ConnectInfo(peer): ConnectInfo<SocketAddr>, req: axum::extract::Request) -> Response {
-    let Some(nom) = crate::webproxy::cookie(req.headers(), crate::webproxy::APP_COOKIE) else {
+    let Some(nom) = crate::webproxy::cookie(req.headers(), crate::webproxy::APP_COOKIE).filter(|_| !separate_hosts(&portal, &req)) else {
         return err(StatusCode::NOT_FOUND, t!("Page not found", "Page introuvable"));
     };
     let path = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
@@ -2404,7 +2491,61 @@ async fn web_proxy(portal: &Portal, peer: SocketAddr, nom: &str, path: String, r
     .await;
     let checked: anyhow::Result<Result<(User, model::Target), Response>> = checked;
     match checked {
-        Ok(Ok((user, target))) => crate::webproxy::forward(&portal.state, &user, &target, req, &path, false, &format!("{ip} (web)")).await,
+        Ok(Ok((user, target))) => crate::webproxy::forward(&portal.state, &user, &target, req, &path, crate::webproxy::Via::Path, &format!("{ip} (web)")).await,
+        Ok(Err(res)) => res,
+        Err(e) => internal(e),
+    }
+}
+
+/// Requête arrivée sur l'hôte propre à une interface web (A1). Deux cas : l'entrée, qui
+/// échange le jeton du portail contre la clé de session de cet hôte, et tout le reste, relayé
+/// au serveur tant que la session du portail qui l'a ouverte vit encore.
+async fn web_host(portal: &Portal, peer: SocketAddr, entry: Entry, label: &str, req: axum::extract::Request) -> Response {
+    use crate::webproxy::{self, page};
+    let headers = req.headers().clone();
+    let ip = client_ip(portal, peer, &headers);
+    let state = &portal.state;
+    let path = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
+    // Rien de la requête n'est tenu pendant les attentes : seulement ces copies.
+    let get = req.method() == axum::http::Method::GET;
+    let entering = req.uri().path() == webproxy::ENTRY_PATH;
+    let ticket = req.uri().query().and_then(|q| q.split('&').find_map(|p| p.strip_prefix("jeton="))).unwrap_or_default().to_string();
+    let checked = async {
+        let s = settings(state).await?;
+        if !s.enabled {
+            return Ok(Err(page(StatusCode::SERVICE_UNAVAILABLE, t!("Portal closed", "Portail fermé"))));
+        }
+        // Session finie ou jamais ouverte : retour au portail quand son adresse est connue.
+        let ended = || match s.url_for(entry) {
+            url if !url.is_empty() && get => (StatusCode::FOUND, [(header::LOCATION, format!("{url}/?accueil"))]).into_response(),
+            _ => page(StatusCode::UNAUTHORIZED, t!("Session ended: open the server again from the portal", "Session terminée : rouvrez le serveur depuis le portail")),
+        };
+        let serves = |t: &model::Target| t.is_web() && webproxy::host_label(t) == label;
+        if entering {
+            let Some((user_id, target_id, session)) = webproxy::take_entry(&ticket) else { return Ok(Err(ended())) };
+            if model::target_by_id(&state.db, target_id).await?.filter(serves).is_none() {
+                return Ok(Err(ended()));
+            }
+            let key = webproxy::new_portal_key(user_id, target_id, session)?;
+            let cookie = format!("{}={key}; Path=/; HttpOnly; Secure; SameSite=Lax", webproxy::HOST_COOKIE);
+            let headers = [(header::SET_COOKIE, cookie), (header::LOCATION, "/".to_string()), (header::CACHE_CONTROL, "no-store".to_string()), (header::REFERRER_POLICY, "no-referrer".to_string())];
+            return Ok(Err((StatusCode::FOUND, headers).into_response()));
+        }
+        let Some((user_id, target_id, session)) = webproxy::cookie(&headers, webproxy::HOST_COOKIE).and_then(|k| webproxy::portal_key_owner(&k)) else {
+            return Ok(Err(ended()));
+        };
+        let Some(w) = web_session_hash(portal, &session, &s, true).await?.filter(|w| w.user.id == user_id) else {
+            return Ok(Err(ended()));
+        };
+        match model::target_by_id(&state.db, target_id).await?.filter(serves) {
+            Some(t) if webproxy::allowed(state, &w.user, &t).await? => Ok(Ok((w.user, t))),
+            _ => Ok(Err(page(StatusCode::FORBIDDEN, t!("Server not allowed at the moment", "Serveur non autorisé en ce moment")))),
+        }
+    }
+    .await;
+    let checked: anyhow::Result<Result<(User, model::Target), Response>> = checked;
+    match checked {
+        Ok(Ok((user, target))) => webproxy::forward(state, &user, &target, req, &path, webproxy::Via::Host, &format!("{ip} (web)")).await,
         Ok(Err(res)) => res,
         Err(e) => internal(e),
     }

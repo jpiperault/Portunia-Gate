@@ -67,7 +67,100 @@ pub struct Proxied;
 struct WebKey {
     user: Uuid,
     target: Uuid,
+    /// Session du portail qui a ouvert l'interface (son empreinte) ; aucune pour Portunia.
+    session: Option<String>,
     expires: Instant,
+}
+
+/// Cookie de la clé de session sur l'hôte propre à une interface (A1) : posé par cet hôte
+/// seulement, jamais par un voisin du même domaine.
+pub const HOST_COOKIE: &str = "__Host-portunia_gate_web_cle";
+/// Entrée d'une interface sur son hôte : échange le jeton à usage unique contre la clé.
+pub const ENTRY_PATH: &str = "/.portunia-gate/entree";
+/// Durée du jeton d'entrée : le temps d'une redirection.
+const ENTRY_LIFETIME: Duration = Duration::from_secs(30);
+
+/// Par où le navigateur atteint l'interface.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Via {
+    /// Relais local de Portunia : http simple sur 127.0.0.1, chemins à la racine.
+    Portunia,
+    /// Portail, même origine : chemins sous /web/<nom>.
+    Path,
+    /// Portail, hôte propre à l'interface (A1) : chemins à la racine.
+    Host,
+}
+
+/// Jetons d'entrée en attente : (compte, serveur, session du portail, échéance).
+static ENTRIES: LazyLock<Mutex<HashMap<String, (Uuid, Uuid, String, Instant)>>> = LazyLock::new(Mutex::default);
+
+fn random_token() -> Result<String> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    Ok(URL_SAFE_NO_PAD.encode(crate::keys::random::<32>()?))
+}
+
+/// Jeton à usage unique donné par le portail pour entrer sur l'hôte de l'interface.
+pub fn new_entry(user: Uuid, target: Uuid, session: &str) -> Result<String> {
+    let ticket = random_token()?;
+    let mut all = ENTRIES.lock().unwrap();
+    all.retain(|_, e| e.3 > Instant::now());
+    all.insert(crate::keys::sha256_hex(ticket.as_bytes()), (user, target, session.to_string(), Instant::now() + ENTRY_LIFETIME));
+    Ok(ticket)
+}
+
+/// Consomme un jeton d'entrée : (compte, serveur, session du portail).
+pub fn take_entry(ticket: &str) -> Option<(Uuid, Uuid, String)> {
+    let e = ENTRIES.lock().unwrap().remove(&crate::keys::sha256_hex(ticket.as_bytes()))?;
+    (e.3 > Instant::now()).then_some((e.0, e.1, e.2))
+}
+
+/// Clé de session web sur l'hôte d'une interface, liée à la session du portail.
+pub fn new_portal_key(user: Uuid, target: Uuid, session: String) -> Result<String> {
+    let key = random_token()?;
+    let mut keys = KEYS.lock().unwrap();
+    keys.retain(|_, k| k.expires > Instant::now());
+    keys.insert(key.clone(), WebKey { user, target, session: Some(session), expires: Instant::now() + KEY_LIFETIME });
+    Ok(key)
+}
+
+/// Compte, serveur et session du portail d'une clé posée sur l'hôte d'une interface.
+pub fn portal_key_owner(key: &str) -> Option<(Uuid, Uuid, String)> {
+    let keys = KEYS.lock().unwrap();
+    let k = keys.get(key).filter(|k| k.expires > Instant::now())?;
+    Some((k.user, k.target, k.session.clone()?))
+}
+
+/// Étiquette DNS d'une interface : son nom réduit à a-z, 0-9 et tirets, puis le début de son
+/// identifiant. Deux serveurs n'ont donc jamais la même origine (B7).
+pub fn host_label(target: &Target) -> String {
+    let mut slug = String::new();
+    for c in target.name.chars() {
+        let c = c.to_ascii_lowercase();
+        if c.is_ascii_alphanumeric() {
+            slug.push(c);
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+        if slug.len() >= 40 {
+            break;
+        }
+    }
+    let slug = slug.trim_end_matches('-');
+    format!("{}-{}", if slug.is_empty() { "web" } else { slug }, &target.id.simple().to_string()[..8])
+}
+
+/// Domaine des interfaces web (« web.acme.fr », « *.web.acme.fr » accepté) ; vide : aucun.
+pub fn parse_web_domain(input: &str) -> Result<String> {
+    let domain = input.trim().to_ascii_lowercase();
+    let domain = domain.trim_start_matches("*.").trim_matches('.').to_string();
+    if domain.is_empty() {
+        return Ok(domain);
+    }
+    let label = |l: &str| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    if domain.len() > 180 || domain.split('.').count() < 2 || !domain.split('.').all(label) {
+        bail!(t!("Domain of the web interfaces: a name such as web.example.com", "Domaine des interfaces web : un nom comme web.exemple.fr"));
+    }
+    Ok(domain)
 }
 
 static KEYS: LazyLock<Mutex<HashMap<String, WebKey>>> = LazyLock::new(Mutex::default);
@@ -80,7 +173,7 @@ pub fn new_key(user: Uuid, target: Uuid) -> Result<String> {
     let key = URL_SAFE_NO_PAD.encode(crate::keys::random::<32>()?);
     let mut keys = KEYS.lock().unwrap();
     keys.retain(|_, k| k.expires > Instant::now());
-    keys.insert(key.clone(), WebKey { user, target, expires: Instant::now() + KEY_LIFETIME });
+    keys.insert(key.clone(), WebKey { user, target, session: None, expires: Instant::now() + KEY_LIFETIME });
     Ok(key)
 }
 
@@ -93,7 +186,8 @@ pub fn forget_user(user: Uuid) {
 
 /// Compte et serveur d'une clé encore valable.
 pub fn key_owner(key: &str) -> Option<(Uuid, Uuid)> {
-    KEYS.lock().unwrap().get(key).filter(|k| k.expires > Instant::now()).map(|k| (k.user, k.target))
+    // Une clé du portail ne vaut jamais sur le port de l'API.
+    KEYS.lock().unwrap().get(key).filter(|k| k.expires > Instant::now() && k.session.is_none()).map(|k| (k.user, k.target))
 }
 
 /// Valeur d'un cookie de la requête.
@@ -155,12 +249,19 @@ fn dropped_upstream(name: &HeaderName) -> bool {
     HOP.contains(&n) || n.starts_with("cf-") || n.starts_with("x-forwarded-") || n == "forwarded" || n == "x-real-ip" || n == "cdn-loop" || n == "x-portunia-gate"
 }
 
-/// Cookies de la requête sans ceux de la Gate (tous ceux qui commencent par « portunia_gate_ »).
+/// Nom d'un cookie de la Gate (« portunia_gate… », préfixes __Host- et __Secure- compris).
+fn own_name(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    let name = name.strip_prefix("__host-").or_else(|| name.strip_prefix("__secure-")).unwrap_or(&name);
+    name.starts_with("portunia_gate")
+}
+
+/// Cookies de la requête sans ceux de la Gate.
 fn strip_own_cookies(value: &str) -> String {
     value
         .split(';')
         .map(str::trim)
-        .filter(|c| !c.is_empty() && !c.starts_with("portunia_gate_"))
+        .filter(|c| !c.is_empty() && !own_name(c.split('=').next().unwrap_or("")))
         .collect::<Vec<_>>()
         .join("; ")
 }
@@ -169,9 +270,7 @@ fn strip_own_cookies(value: &str) -> String {
 /// (Portunia, 127.0.0.1) : sans `Secure`, et `SameSite=None` devient `Lax`.
 /// Cookie au nom de la Gate (« portunia_gate… », préfixes __Host- et __Secure- compris).
 fn own_cookie(set_cookie: &str) -> bool {
-    let name = set_cookie.split(['=', ';']).next().unwrap_or("").trim().to_ascii_lowercase();
-    let name = name.strip_prefix("__host-").or_else(|| name.strip_prefix("__secure-")).unwrap_or(&name);
-    name.starts_with("portunia_gate")
+    own_name(set_cookie.split(['=', ';']).next().unwrap_or(""))
 }
 
 fn rewrite_cookie(value: &str, plain: bool) -> String {
@@ -210,6 +309,22 @@ fn rewrite_referer(value: &str, origin: &str) -> String {
     match value.split_once("://").and_then(|(_, rest)| rest.find('/').map(|i| &rest[i..])) {
         Some(path) => format!("{origin}{path}"),
         None => origin.to_string(),
+    }
+}
+
+/// Requête venue d'une page de cette même adresse, ou tapée par l'utilisateur : seul cas où
+/// `Origin` et `Referer` sont réécrits (B8). Un autre site, ou un autre port de 127.0.0.1,
+/// garde sa vraie origine : les contrôles anti-CSRF de l'application continuent de servir.
+fn own_page(headers: &HeaderMap) -> bool {
+    let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    if let Some(site) = text("sec-fetch-site") {
+        return matches!(site, "same-origin" | "none");
+    }
+    // Navigateur ancien ou autre client : l'origine annoncée doit être l'adresse demandée.
+    match (text("origin"), text("host")) {
+        (None, _) => true,
+        (Some(origin), Some(host)) => origin.split_once("://").is_some_and(|(_, h)| h.eq_ignore_ascii_case(host)),
+        _ => false,
     }
 }
 
@@ -255,7 +370,7 @@ async fn connect(state: &State, user: &User, target: &Target) -> Result<Box<dyn 
 trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static> Io for T {}
 
-fn page(status: StatusCode, text: &str) -> Response<Body> {
+pub(crate) fn page(status: StatusCode, text: &str) -> Response<Body> {
     let mut res = Response::new(Body::from(format!("<!doctype html><meta charset=\"utf-8\"><title>Portunia Gate</title><p style=\"font:15px system-ui;margin:40px\">{}</p>", text.replace('<', "&lt;"))));
     *res.status_mut() = status;
     res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
@@ -263,17 +378,16 @@ fn page(status: StatusCode, text: &str) -> Response<Body> {
 }
 
 /// Relaie la requête vers le serveur (`path` : chemin et paramètres côté serveur).
-/// `plain` : le navigateur parle en http simple (relais local de Portunia).
-pub async fn forward(state: &State, user: &User, target: &Target, mut req: Request<Body>, path: &str, plain: bool, client_addr: &str) -> Response<Body> {
+pub async fn forward(state: &State, user: &User, target: &Target, mut req: Request<Body>, path: &str, via: Via, client_addr: &str) -> Response<Body> {
     // Script de service worker : refusé, il pourrait capter le portail entier (A1).
     if req.headers().get("service-worker").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"script")) {
         return page(StatusCode::FORBIDDEN, t!("Service workers are not allowed through the Gate", "Service workers refusés par la Gate"));
     }
     // Session web : ouverte à la première requête ; refus si elle a été coupée.
-    if let Err(why) = websession::touch(state, user, target, client_addr, !plain).await {
+    if let Err(why) = websession::touch(state, user, target, client_addr, via != Via::Portunia).await {
         return page(StatusCode::FORBIDDEN, &why);
     }
-    match relay(state, user, target, &mut req, path, plain, client_addr).await {
+    match relay(state, user, target, &mut req, path, via, client_addr).await {
         Ok(res) => res,
         Err(e) => {
             tracing::warn!("{} {}: {e:#}", t!("web interface", "interface web"), target.name);
@@ -283,11 +397,21 @@ pub async fn forward(state: &State, user: &User, target: &Target, mut req: Reque
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn relay(state: &State, user: &User, target: &Target, req: &mut Request<Body>, path: &str, plain: bool, client_addr: &str) -> Result<Response<Body>> {
+async fn relay(state: &State, user: &User, target: &Target, req: &mut Request<Body>, path: &str, via: Via, client_addr: &str) -> Result<Response<Body>> {
+    // Le navigateur parle en http simple (relais local de Portunia).
+    let plain = via == Via::Portunia;
     let origin = origin(target);
     // Portail (http chiffré) : chemins de l'application sous /web/<nom> ; Portunia : à la racine.
-    let prefix = if plain { String::new() } else { format!("/web/{}", target.name) };
+    let prefix = if via == Via::Path { format!("/web/{}", target.name) } else { String::new() };
     let upgrade = req.headers().get(header::UPGRADE).cloned();
+    // Écriture ou canal ouvert par un autre site : refusé avant tout envoi au serveur (B8).
+    let own = own_page(req.headers());
+    let safe = matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS);
+    if !own && (!safe || upgrade.is_some()) {
+        let from = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()).unwrap_or_default().chars().take(200).collect::<String>();
+        audit::note(&state.db, &user.login, "web.envoi_croise", json!({ "cible": target.name, "origine": from, "methode": req.method().as_str(), "chemin": path.split('?').next().unwrap_or(path), "adresse": client_addr })).await;
+        return Ok(page(StatusCode::FORBIDDEN, t!("Request sent by another site: refused by the Gate", "Requête envoyée par un autre site : refusée par la Gate")));
+    }
     let client_upgrade = upgrade.as_ref().map(|_| hyper::upgrade::on(&mut *req));
     // Page ouverte (et non image, script ou appel d'API).
     let document = req.method() == axum::http::Method::GET
@@ -358,8 +482,8 @@ async fn relay(state: &State, user: &User, target: &Target, req: &mut Request<Bo
         }
         let value = match name.as_str() {
             "cookie" => HeaderValue::from_str(&strip_own_cookies(value.to_str().unwrap_or_default()))?,
-            "origin" => HeaderValue::from_str(&origin)?,
-            "referer" => HeaderValue::from_str(&rewrite_referer(value.to_str().unwrap_or_default(), &origin))?,
+            "origin" if own => HeaderValue::from_str(&origin)?,
+            "referer" if own =>HeaderValue::from_str(&rewrite_referer(value.to_str().unwrap_or_default(), &origin))?,
             "authorization" => {
                 authorization = true;
                 match vault.as_ref().and_then(|(_, pw)| webvault::substitute_basic(value.to_str().unwrap_or_default(), user.id, target.id, pw)) {
@@ -571,12 +695,57 @@ mod tests {
     fn cookies_de_la_gate_retires() {
         assert_eq!(strip_own_cookies("a=1; portunia_gate_web=vc; portunia_gate_portail=x; b=2"), "a=1; b=2");
         assert_eq!(strip_own_cookies("portunia_gate_web_cle_53211=k"), "");
+        assert_eq!(strip_own_cookies("__Host-portunia_gate_web_cle=k; s=1"), "s=1");
     }
 
     #[test]
     fn cookies_du_serveur() {
         assert_eq!(rewrite_cookie("s=1; Domain=vc.local; Path=/; Secure; SameSite=None", false), "s=1; Path=/; Secure; SameSite=None");
         assert_eq!(rewrite_cookie("s=1; Domain=vc.local; Path=/; Secure; SameSite=None", true), "s=1; Path=/; SameSite=Lax");
+    }
+
+    #[test]
+    fn page_de_la_meme_adresse() {
+        let h = |pairs: &[(&'static str, &'static str)]| {
+            let mut m = HeaderMap::new();
+            for (k, v) in pairs {
+                m.insert(*k, HeaderValue::from_static(v));
+            }
+            m
+        };
+        assert!(own_page(&h(&[("sec-fetch-site", "same-origin"), ("origin", "https://acces.acme.fr")])));
+        assert!(own_page(&h(&[("sec-fetch-site", "none")])));
+        // Autre port de 127.0.0.1 : même site, mais pas la même origine.
+        assert!(!own_page(&h(&[("sec-fetch-site", "same-site"), ("origin", "http://127.0.0.1:9999"), ("host", "127.0.0.1:53211")])));
+        assert!(!own_page(&h(&[("sec-fetch-site", "cross-site"), ("origin", "https://site-pirate.example")])));
+        // Sans Sec-Fetch-Site : l'origine doit être l'adresse demandée.
+        assert!(own_page(&h(&[("host", "127.0.0.1:53211")])));
+        assert!(own_page(&h(&[("origin", "http://127.0.0.1:53211"), ("host", "127.0.0.1:53211")])));
+        assert!(!own_page(&h(&[("origin", "http://127.0.0.1:9999"), ("host", "127.0.0.1:53211")])));
+        assert!(!own_page(&h(&[("origin", "null"), ("host", "acces.acme.fr")])));
+    }
+
+    #[test]
+    fn cle_du_portail_jamais_sur_l_api() {
+        let (user, target) = (Uuid::new_v4(), Uuid::new_v4());
+        let ticket = new_entry(user, target, "session").unwrap();
+        assert_eq!(take_entry(&ticket), Some((user, target, "session".to_string())));
+        assert_eq!(take_entry(&ticket), None, "usage unique");
+        let key = new_portal_key(user, target, "session".into()).unwrap();
+        assert_eq!(portal_key_owner(&key), Some((user, target, "session".to_string())));
+        assert_eq!(key_owner(&key), None);
+        let key = new_key(user, target).unwrap();
+        assert_eq!(key_owner(&key), Some((user, target)));
+        assert_eq!(portal_key_owner(&key), None);
+    }
+
+    #[test]
+    fn domaine_des_interfaces() {
+        assert_eq!(parse_web_domain(" *.Web.Acme.fr. ").unwrap(), "web.acme.fr");
+        assert_eq!(parse_web_domain("").unwrap(), "");
+        for bad in ["acme", "https://web.acme.fr", "web.acme.fr:8443", "web..fr", "-a.fr", "a b.fr"] {
+            assert!(parse_web_domain(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

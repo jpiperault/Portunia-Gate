@@ -252,6 +252,12 @@ enum PortalCmd {
         /// Authenticator code on the internal entry: on, or off (accounts' own combinations still apply).
         #[arg(long, value_parser = parse_switch)]
         internal_code: Option<bool>,
+        /// Domain of the web interfaces (web.example.com): each one gets its own host; empty: same origin as the portal.
+        #[arg(long)]
+        web_domain: Option<String>,
+        /// Same, for the internal entry.
+        #[arg(long)]
+        internal_web_domain: Option<String>,
     },
     /// Closes all web sessions without closing the portal (within 30 seconds).
     CloseSessions,
@@ -2595,7 +2601,7 @@ async fn portal_cmd(state: &State, cmd: PortalCmd) -> Result<()> {
             }
             return Ok(());
         }
-        PortalCmd::Set { url, group, duration, idle, clipboard, code, turnstile_site, turnstile_secret, internal_url, internal_code } => {
+        PortalCmd::Set { url, group, duration, idle, clipboard, code, turnstile_site, turnstile_secret, internal_url, internal_code, web_domain, internal_web_domain } => {
             let mut changed = serde_json::Map::new();
             if let Some(url) = url {
                 let url = url.trim().trim_end_matches('/').to_string();
@@ -2637,6 +2643,11 @@ async fn portal_cmd(state: &State, cmd: PortalCmd) -> Result<()> {
             }
             if let Some(v) = internal_code {
                 changed.insert("interne_code_toujours".into(), json!(v));
+            }
+            for (key, value) in [("web_domaine", web_domain), ("interne_web_domaine", internal_web_domain)] {
+                if let Some(domain) = value {
+                    changed.insert(key.into(), json!(webproxy::parse_web_domain(&domain)?));
+                }
             }
             // Tout est vérifié avant d'écrire : une valeur refusée ne laisse rien à moitié changé.
             for (key, value) in &changed {
@@ -2980,6 +2991,14 @@ async fn portal_cmd(state: &State, cmd: PortalCmd) -> Result<()> {
     println!("{} {}", t!("Trusted proxies:", "Proxys de confiance :"), e.proxies.join(", "));
     println!("{} {}", t!("Address header:", "En-tête de l'adresse :"), e.header);
     println!("{} {}", t!("Allowed networks (direct):", "Réseaux autorisés (direct) :"), e.networks.join(", "));
+    let domain = |d: &str| if d.is_empty() { t!("none (same origin as the portal)", "aucun (même origine que le portail)").to_string() } else { format!("*.{d}") };
+    println!(
+        "{} {} · {} {}",
+        t!("Web interfaces domain:", "Domaine des interfaces web :"),
+        domain(&e.web_domain),
+        t!("internal entry:", "entrée interne :"),
+        domain(&e.internal_web_domain)
+    );
     if e.internal_open() {
         println!(
             "{} {} · {} · {}",

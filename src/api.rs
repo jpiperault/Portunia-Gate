@@ -2382,7 +2382,7 @@ async fn web_any(AxState(api): Ctx, ConnectInfo(peer): ConnectInfo<SocketAddr>, 
     }
     .await;
     match found {
-        Ok(Some((user, target))) => crate::webproxy::forward(state, &user, &target, req, &path, true, &peer.ip().to_string()).await,
+        Ok(Some((user, target))) => crate::webproxy::forward(state, &user, &target, req, &path, crate::webproxy::Via::Portunia, &peer.ip().to_string()).await,
         Ok(None) => web_refused(StatusCode::FORBIDDEN, t!("Server not allowed at the moment: open it again from Portunia", "Serveur non autorisé en ce moment : rouvrez-le depuis Portunia")),
         Err(e) => web_refused(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
@@ -2696,7 +2696,10 @@ async fn admin_portal(AxState(api): Ctx, headers: HeaderMap) -> ApiResult {
             "reseaux": exposed.internal_networks,
             "url": s.internal_url,
             "code_toujours": s.internal_code_always,
+            "web_domaine": exposed.internal_web_domain,
         },
+        // Domaine des interfaces web : chacune sur son hôte, hors de l'origine du portail (A1).
+        "web_domaine": exposed.web_domain,
         "relais": crate::relay::report(state).await?,
         "actif": s.enabled,
         "url": s.url,
@@ -2789,6 +2792,9 @@ struct PortalBody {
     /// Adresse de l'entrée interne (https://…) ; vide : l'hôte demandé par le navigateur.
     interne_url: Option<String>,
     interne_code_toujours: Option<bool>,
+    /// Domaine des interfaces web (« web.acme.fr ») ; vide : sur l'origine du portail.
+    web_domaine: Option<String>,
+    interne_web_domaine: Option<String>,
 }
 
 async fn admin_portal_update(AxState(api): Ctx, headers: HeaderMap, Json(body): Json<PortalBody>) -> ApiResult {
@@ -2811,6 +2817,13 @@ async fn admin_portal_update(AxState(api): Ctx, headers: HeaderMap, Json(body): 
         }
         model::set_setting(db, "portail_interne_url", json!(url)).await?;
         changed.insert("interne_url".into(), json!(url));
+    }
+    for (key, value) in [("web_domaine", body.web_domaine), ("interne_web_domaine", body.interne_web_domaine)] {
+        if let Some(domain) = value {
+            let domain = crate::webproxy::parse_web_domain(&domain).map_err(|e| err(StatusCode::BAD_REQUEST, &e.to_string()))?;
+            model::set_setting(db, &format!("portail_{key}"), json!(domain)).await?;
+            changed.insert(key.into(), json!(domain));
+        }
     }
     if let Some(v) = body.interne_code_toujours {
         model::set_setting(db, "portail_interne_code_toujours", json!(v)).await?;
@@ -2892,6 +2905,7 @@ async fn admin_portal_update(AxState(api): Ctx, headers: HeaderMap, Json(body): 
         }
     }
     state.live.recheck();
+    crate::portal::reload_exposure(state).await?;
     if !changed.is_empty() {
         audit::note(db, &actor.login, "portail.modifie", Value::Object(changed)).await;
     }

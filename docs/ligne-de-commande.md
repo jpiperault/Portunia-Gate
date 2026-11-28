@@ -226,6 +226,8 @@ sudo portunia-gate portal expose cloudflare               # entrée externe : cl
 sudo portunia-gate portal expose --internal on            # entrée interne en plus (réseaux vides : réseaux privés)
 sudo portunia-gate portal expose --internal-networks 10.0.0.0/8,192.168.10.0/24
 sudo portunia-gate portal set --internal-url https://gate.lan:8446 --internal-code off   # adresse sur le réseau ; code selon le compte
+sudo portunia-gate portal set --web-domain web.exemple.fr           # chaque interface web sur son propre hôte (il faut *.web.exemple.fr dans le DNS et dans le certificat)
+sudo portunia-gate portal set --internal-web-domain web.gate.lan    # de même pour l'entrée interne ; valeur vide : retour à /web/<nom> sur le portail
 sudo portunia-gate portal expose internal                 # pas d'entrée externe : entrée interne seulement
 sudo portunia-gate portal expose proxy --trusted 10.0.5.10,10.0.5.11 --header X-Forwarded-For
 sudo portunia-gate portal tunnel -                        # jeton du tunnel Cloudflare lu sur l'entrée standard ; --remove l'arrête
